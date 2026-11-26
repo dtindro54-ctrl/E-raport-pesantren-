@@ -1,0 +1,1223 @@
+<?php
+// Keamanan sesi: cookie hanya dikirim melalui HTTPS bila tersedia.
+$isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off');
+ini_set('session.use_strict_mode', '1');
+ini_set('session.use_only_cookies', '1');
+session_set_cookie_params([
+    'lifetime' => 0, 'path' => '/', 'secure' => $isHttps,
+    'httponly' => true, 'samesite' => 'Lax'
+]);
+session_start();
+if (empty($_SESSION['csrf_token'])) {
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+}
+
+function h($value): string {
+    return htmlspecialchars((string)($value ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+function requireRole(array $roles): void {
+    $role = $_SESSION['user']['role'] ?? '';
+    if (!in_array($role, $roles, true)) {
+        http_response_code(403);
+        exit('Akses ditolak. Anda tidak memiliki hak untuk melakukan tindakan ini.');
+    }
+}
+function validInt($value, int $min = 1): ?int {
+    $v = filter_var($value, FILTER_VALIDATE_INT);
+    return ($v !== false && $v >= $min) ? $v : null;
+}
+function postText(string $key, int $max = 255, bool $required = false): string {
+    $value = trim((string)($_POST[$key] ?? ''));
+    if ($required && $value === '') { http_response_code(422); exit('Kolom ' . h($key) . ' wajib diisi.'); }
+    if (strlen($value) > ($max * 4)) { http_response_code(422); exit('Kolom ' . h($key) . ' terlalu panjang.'); }
+    return $value;
+}
+
+// Semua formulir POST wajib membawa token CSRF yang valid.
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $postedToken = $_POST['csrf_token'] ?? '';
+    if (!is_string($postedToken) || !hash_equals($_SESSION['csrf_token'], $postedToken)) {
+        http_response_code(419);
+        exit('Sesi formulir tidak valid atau kedaluwarsa. Muat ulang halaman, lalu coba lagi.');
+    }
+}
+
+
+// =========================================================================
+// 1. INISIALISASI DATABASE SQLITE OTOMATIS (1 FILE DATABASE PER SEKOLAH)
+// =========================================================================
+$legacyDbFile = __DIR__ . '/database_erapor_2025.sqlite';
+$documentRoot = realpath((string)($_SERVER['DOCUMENT_ROOT'] ?? ''));
+$dataBaseDir = $documentRoot ? dirname($documentRoot) : dirname(__DIR__);
+$instanceKey = hash('sha256', realpath(__DIR__) ?: __DIR__);
+$dataDir = $dataBaseDir . DIRECTORY_SEPARATOR . 'private_erapor_data' . DIRECTORY_SEPARATOR . $instanceKey;
+$dbFile = $dataDir . DIRECTORY_SEPARATOR . 'database_erapor_2025.sqlite';
+
+try {
+    if (!is_dir($dataDir) && !mkdir($dataDir, 0700, true) && !is_dir($dataDir)) {
+        throw new RuntimeException('Direktori data privat tidak dapat dibuat.');
+    }
+    @chmod($dataDir, 0700);
+    $realDataDir = realpath($dataDir);
+    if ($documentRoot && $realDataDir && ($realDataDir === $documentRoot || str_starts_with($realDataDir, $documentRoot . DIRECTORY_SEPARATOR))) {
+        throw new RuntimeException('Direktori database harus berada di luar document root web.');
+    }
+    // Migrasi sekali dari lokasi lama yang mungkin dapat diakses melalui web.
+    if (is_file($legacyDbFile) && !is_file($dbFile)) {
+        $legacyPdo = new PDO('sqlite:' . $legacyDbFile);
+        $legacyPdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $legacyPdo->exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        unset($legacyPdo);
+        @unlink($legacyDbFile . '-wal');
+        @unlink($legacyDbFile . '-shm');
+        if (!rename($legacyDbFile, $dbFile)) {
+            if (!copy($legacyDbFile, $dbFile)) { throw new RuntimeException('Database lama tidak dapat dipindahkan ke direktori privat.'); }
+            if (!unlink($legacyDbFile)) { throw new RuntimeException('Salinan database berhasil dibuat, tetapi file lama gagal dihapus. Hapus file lama secara manual setelah memastikan salinan aman.'); }
+        }
+        @chmod($dbFile, 0600);
+    }
+    $pdo = new PDO('sqlite:' . $dbFile);
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+    $pdo->exec('PRAGMA foreign_keys = ON');
+    $pdo->exec('PRAGMA busy_timeout = 5000');
+} catch (Throwable $e) {
+    error_log('SQLite connection error: ' . $e->getMessage()); http_response_code(500); die('Database tidak dapat dibuka. Pastikan PDO_SQLITE aktif dan direktori data privat di luar document root dapat ditulis.');
+}
+
+// Buat struktur tabel otomatis jika belum ada
+$pdo->exec("
+CREATE TABLE IF NOT EXISTS login_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    identity_hash TEXT NOT NULL,
+    attempted_at INTEGER NOT NULL,
+    success INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_login_attempts_identity_time ON login_attempts(identity_hash, attempted_at);
+CREATE TABLE IF NOT EXISTS activity_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NULL,
+    action TEXT NOT NULL,
+    detail TEXT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS sekolah (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    jenjang TEXT,
+    nama_madrasah TEXT,
+    npsn TEXT,
+    nsm TEXT,
+    alamat TEXT,
+    kabupaten_kota TEXT,
+    provinsi TEXT,
+    kepala_madrasah TEXT,
+    nip_kepala TEXT,
+    tahun_ajaran TEXT,
+    semester TEXT,
+    tanggal_rapor TEXT
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT,
+    nip TEXT,
+    email TEXT UNIQUE,
+    password TEXT,
+    role TEXT, -- admin, wali_kelas, guru_mapel, musyrif
+    kelas_id INTEGER NULL
+);
+
+CREATE TABLE IF NOT EXISTS kelas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nama_kelas TEXT,
+    fase TEXT,
+    wali_kelas TEXT,
+    nip_wali TEXT
+);
+
+CREATE TABLE IF NOT EXISTS santris (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kelas_id INTEGER,
+    nis TEXT,
+    nisn TEXT,
+    nama_lengkap TEXT,
+    jenis_kelamin TEXT,
+    tempat_lahir TEXT,
+    tanggal_lahir TEXT,
+    kamar_asrama TEXT
+);
+
+CREATE TABLE IF NOT EXISTS mapels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kelompok TEXT, -- B_PAI_ARAB, A_UMUM, D_DINIYAH
+    nama_mapel TEXT,
+    urutan INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS guru_mapels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    kelas_id INTEGER,
+    mapel_id INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS tujuan_pembelajarans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mapel_id INTEGER,
+    fase TEXT,
+    urutan_atp INTEGER,
+    kode_tp TEXT,
+    elemen_cp TEXT,
+    deskripsi_tp TEXT
+);
+
+CREATE TABLE IF NOT EXISTS nilai_detail_tps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    santri_id INTEGER,
+    tp_id INTEGER,
+    skor_tp REAL,
+    UNIQUE(santri_id, tp_id)
+);
+
+CREATE TABLE IF NOT EXISTS nilais (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    santri_id INTEGER,
+    mapel_id INTEGER,
+    nilai_akhir REAL,
+    deskripsi_tercapai TEXT,
+    deskripsi_bimbingan TEXT,
+    UNIQUE(santri_id, mapel_id)
+);
+
+CREATE TABLE IF NOT EXISTS nilai_ponpes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    santri_id INTEGER UNIQUE,
+    capaian_tahfidz TEXT,
+    predikat_tahfidz TEXT,
+    akhlak_asrama TEXT,
+    ibadah_ubudiyah TEXT,
+    sakit INTEGER DEFAULT 0,
+    izin INTEGER DEFAULT 0,
+    alpha INTEGER DEFAULT 0,
+    catatan TEXT,
+    p5ra_tema TEXT,
+    p5ra_judul TEXT,
+    p5ra_nilai_rahmatan TEXT,
+    p5ra_predikat TEXT,
+    p5ra_catatan TEXT
+);
+");
+$pdo->exec("CREATE INDEX IF NOT EXISTS idx_santris_kelas ON santris(kelas_id); CREATE INDEX IF NOT EXISTS idx_tp_mapel_fase ON tujuan_pembelajarans(mapel_id, fase); CREATE INDEX IF NOT EXISTS idx_nilai_santri ON nilais(santri_id); CREATE INDEX IF NOT EXISTS idx_nilai_tp_santri ON nilai_detail_tps(santri_id);");
+
+// Cek apakah sekolah sudah diinstal
+$sekolah = $pdo->query("SELECT * FROM sekolah LIMIT 1")->fetch();
+$pageParam = $_GET['page'] ?? null;
+$page = is_string($pageParam) ? $pageParam : ($sekolah ? (isset($_SESSION['user']) ? 'dashboard' : 'home') : 'install');
+$flash = $_SESSION['flash'] ?? null;
+unset($_SESSION['flash']);
+
+function setFlash($msg, $type = 'success') {
+    $_SESSION['flash'] = ['msg' => $msg, 'type' => $type];
+}
+
+// =========================================================================
+// 2. PROSES AKSI (POST & GET HANDLERS)
+// =========================================================================
+
+// A. PROSES INSTALASI APLIKASI & REGISTRASI SEKOLAH (NPSN)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $page === 'install' && !$sekolah) {
+    $requiredInstall = ['jenjang','nama_madrasah','npsn','alamat','kabupaten_kota','provinsi','kepala_madrasah','tahun_ajaran','semester','tanggal_rapor','admin_name','admin_email','admin_password'];
+    foreach ($requiredInstall as $field) {
+        if (trim((string)($_POST[$field] ?? '')) === '') { http_response_code(422); exit('Data instalasi belum lengkap: ' . h($field)); }
+    }
+    if (!in_array($_POST['jenjang'], ['RA','MI','MTs','MA','PESANTREN'], true) || !in_array($_POST['semester'], ['Ganjil','Genap'], true) || !preg_match('/^[0-9]{8}$/', $_POST['npsn']) || !filter_var($_POST['admin_email'], FILTER_VALIDATE_EMAIL) || strlen($_POST['admin_password']) < 8) {
+        http_response_code(422); exit('Periksa jenjang, NPSN (8 digit), semester, email, dan password (minimal 8 karakter).');
+    }
+    $pdo->beginTransaction();
+    try {
+    $stmt = $pdo->prepare("INSERT INTO sekolah (jenjang, nama_madrasah, npsn, nsm, alamat, kabupaten_kota, provinsi, kepala_madrasah, nip_kepala, tahun_ajaran, semester, tanggal_rapor) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)");
+    $stmt->execute([
+        $_POST['jenjang'], strtoupper($_POST['nama_madrasah']), $_POST['npsn'], $_POST['nsm'],
+        $_POST['alamat'], $_POST['kabupaten_kota'], $_POST['provinsi'],
+        $_POST['kepala_madrasah'], $_POST['nip_kepala'], $_POST['tahun_ajaran'], $_POST['semester'], $_POST['tanggal_rapor']
+    ]);
+
+    $stmtUser = $pdo->prepare("INSERT INTO users (name, nip, email, password, role) VALUES (?,?,?,?,?)");
+    $stmtUser->execute([$_POST['admin_name'], '-', $_POST['admin_email'], password_hash($_POST['admin_password'], PASSWORD_DEFAULT), 'admin']);
+
+    // Seed Mata Pelajaran Standar Kemenag & Diniyah
+    $defaultMapels = [
+        ['B_PAI_ARAB', 'Al-Qur\'an Hadits', 1],
+        ['B_PAI_ARAB', 'Akidah Akhlak', 2],
+        ['B_PAI_ARAB', 'Fikih', 3],
+        ['B_PAI_ARAB', 'Sejarah Kebudayaan Islam (SKI)', 4],
+        ['B_PAI_ARAB', 'Bahasa Arab', 5],
+        ['A_UMUM', 'Pendidikan Pancasila', 6],
+        ['A_UMUM', 'Bahasa Indonesia', 7],
+        ['A_UMUM', 'Matematika', 8],
+        ['A_UMUM', 'Ilmu Pengetahuan Alam dan Sosial (IPAS)', 9],
+        ['A_UMUM', 'Bahasa Inggris', 10],
+        ['D_DINIYAH', 'Tahfidz Al-Qur\'an & Tajwid', 11],
+        ['D_DINIYAH', 'Kitab Kuning (Nahwu & Shorof)', 12],
+    ];
+    $stmtMapel = $pdo->prepare("INSERT INTO mapels (kelompok, nama_mapel, urutan) VALUES (?,?,?)");
+    foreach ($defaultMapels as $m) $stmtMapel->execute($m);
+
+    $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        error_log('Installation failed: ' . $e->getMessage());
+        http_response_code(500); exit('Instalasi gagal. Periksa data dan log server.');
+    }
+    setFlash("Instalasi Berhasil! Silakan login menggunakan akun Administrator Anda.");
+    header("Location: ?page=login");
+    exit;
+}
+
+// B. PROSES LOGIN & LOGOUT
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $page === 'login') {
+    $email = strtolower(trim((string)($_POST['email'] ?? '')));
+    $password = (string)($_POST['password'] ?? '');
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($password) > 4096) {
+        setFlash('Email atau password salah!', 'error');
+        header('Location: ?page=login'); exit;
+    }
+    $ip = (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+    $identityHash = hash('sha256', $email . '|' . $ip);
+    $cutoff = time() - 900;
+    $attemptStmt = $pdo->prepare('SELECT COUNT(*) FROM login_attempts WHERE identity_hash=? AND attempted_at>=? AND success=0');
+    $attemptStmt->execute([$identityHash, $cutoff]);
+    if ((int)$attemptStmt->fetchColumn() >= 5) {
+        http_response_code(429);
+        setFlash('Terlalu banyak percobaan login. Silakan coba kembali 15 menit lagi.', 'error');
+        header('Location: ?page=login'); exit;
+    }
+    $stmt = $pdo->prepare('SELECT * FROM users WHERE lower(email)=? LIMIT 1');
+    $stmt->execute([$email]);
+    $user = $stmt->fetch();
+    $ok = $user && in_array($user['role'], ['admin','wali_kelas','guru_mapel','musyrif'], true) && password_verify($password, $user['password']);
+    $logAttempt = $pdo->prepare('INSERT INTO login_attempts(identity_hash,attempted_at,success) VALUES(?,?,?)');
+    $logAttempt->execute([$identityHash, time(), $ok ? 1 : 0]);
+    // Hapus catatan lama agar tabel pembatasan tidak terus membesar.
+    $pdo->prepare('DELETE FROM login_attempts WHERE attempted_at < ?')->execute([time() - 86400]);
+    if ($ok) {
+        if (password_needs_rehash($user['password'], PASSWORD_DEFAULT)) {
+            $pdo->prepare('UPDATE users SET password=? WHERE id=?')->execute([password_hash($password, PASSWORD_DEFAULT), $user['id']]);
+        }
+        session_regenerate_id(true);
+        $_SESSION['user'] = $user;
+        unset($_SESSION['user']['password']);
+        $pdo->prepare('INSERT INTO activity_logs(user_id,action,detail) VALUES(?,?,?)')->execute([$user['id'], 'login', 'Login berhasil']);
+        header('Location: ?page=dashboard'); exit;
+    }
+    setFlash('Email atau password salah!', 'error');
+    header('Location: ?page=login'); exit;
+}
+
+if ($page === 'logout' && $_SERVER['REQUEST_METHOD'] === 'POST' && hash_equals($_SESSION['csrf_token'], (string)($_POST['csrf_token'] ?? ''))) {
+    $_SESSION = [];
+    if (ini_get('session.use_cookies')) { $params = session_get_cookie_params(); setcookie(session_name(), '', time() - 42000, $params['path'], $params['domain'] ?? '', (bool)$params['secure'], (bool)$params['httponly']); }
+    session_destroy();
+    header("Location: ?page=login");
+    exit;
+}
+
+// Proteksi Halaman Wajib Login
+if ($sekolah && !in_array($page, ['home', 'login'], true) && !isset($_SESSION['user'])) {
+    header("Location: ?page=login");
+    exit;
+}
+$currentUser = $_SESSION['user'] ?? null;
+if ($currentUser) { header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0'); header('Pragma: no-cache'); }
+header('X-Frame-Options: SAMEORIGIN');
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: strict-origin-when-cross-origin');
+header('Permissions-Policy: camera=(), microphone=(), geolocation=()');
+$knownPages = ['home','install','login','logout','dashboard','users','kelas','tp','input_nilai','ponpes_wali','pengaturan','backup_db','download_template','cetak_kelas','cetak_rapor'];
+if (!in_array($page, $knownPages, true)) { http_response_code(404); exit('Halaman tidak ditemukan.'); }
+
+// Batasi halaman berdasarkan peran, bukan hanya berdasarkan status login.
+$adminPages = ['users', 'kelas', 'pengaturan'];
+if (in_array($page, $adminPages, true)) requireRole(['admin']);
+if ($page === 'tp') requireRole(['admin', 'guru_mapel']);
+if ($page === 'input_nilai') requireRole(['admin', 'guru_mapel']);
+if ($page === 'ponpes_wali') requireRole(['admin', 'wali_kelas']); // Musyrif dibuka setelah modul penugasan asrama tersedia.
+if ($page === 'backup_db') requireRole(['admin']);
+if ($page === 'cetak_kelas') requireRole(['admin', 'wali_kelas']);
+if ($page === 'cetak_rapor') requireRole(['admin', 'wali_kelas']);
+if ($page === 'download_template') requireRole(['admin']);
+
+
+// C. PROSES MANAJEMEN AKUN, KELAS, SANTRI, TP, NILAI & PENGATURAN
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
+    if (!$currentUser) { http_response_code(401); exit('Silakan login terlebih dahulu.'); }
+    $act = (string)$_POST['action'];
+
+    if ($act === 'add_user' && ($currentUser['role'] ?? '') === 'admin') {
+        $allowedRoles = ['admin','wali_kelas','guru_mapel','musyrif'];
+        if (!filter_var($_POST['email'] ?? '', FILTER_VALIDATE_EMAIL) || !in_array($_POST['role'] ?? '', $allowedRoles, true) || strlen((string)($_POST['password'] ?? '')) < 8 || trim((string)($_POST['name'] ?? '')) === '') { http_response_code(422); exit('Nama, email, peran, atau password tidak valid (password minimal 8 karakter).'); }
+        $newRole = $_POST['role'];
+        $newClassId = validInt($_POST['kelas_id'] ?? null);
+        if (in_array($newRole, ['wali_kelas'], true) && !$newClassId) { http_response_code(422); exit('Wali kelas wajib memiliki penugasan kelas.'); }
+        if ($newClassId) { $checkClass = $pdo->prepare('SELECT id FROM kelas WHERE id=?'); $checkClass->execute([$newClassId]); if (!$checkClass->fetchColumn()) { http_response_code(422); exit('Kelas yang dipilih tidak ditemukan.'); } }
+        if ($newRole === 'wali_kelas' && $newClassId) { $checkWali = $pdo->prepare("SELECT id FROM users WHERE role='wali_kelas' AND kelas_id=?"); $checkWali->execute([$newClassId]); if ($checkWali->fetchColumn()) { http_response_code(409); exit('Kelas tersebut sudah memiliki akun wali kelas.'); } }
+        $stmt = $pdo->prepare("INSERT INTO users (name, nip, email, password, role, kelas_id) VALUES (?,?,?,?,?,?)");
+        $stmt->execute([
+            postText('name', 150, true), postText('nip', 50), strtolower(postText('email', 190, true)),
+            password_hash((string)$_POST['password'], PASSWORD_DEFAULT),
+            $newRole, $newClassId
+        ]);
+        if ($_POST['role'] === 'wali_kelas' && !empty($_POST['kelas_id'])) {
+            $pdo->prepare("UPDATE kelas SET wali_kelas = ?, nip_wali = ? WHERE id = ?")
+                ->execute([$_POST['name'], $_POST['nip'], $_POST['kelas_id']]);
+        }
+        setFlash("Akun pengguna baru berhasil ditambahkan!");
+        header("Location: ?page=users"); exit;
+    }
+
+    if ($act === 'assign_mapel' && ($currentUser['role'] ?? '') === 'admin') {
+        $validAssign = $pdo->prepare("SELECT 1 FROM users u, kelas k, mapels m WHERE u.id=? AND u.role='guru_mapel' AND k.id=? AND m.id=?");
+        $validAssign->execute([$_POST['user_id'] ?? 0, $_POST['kelas_id'] ?? 0, $_POST['mapel_id'] ?? 0]);
+        if (!$validAssign->fetchColumn()) { http_response_code(422); exit('Penugasan guru, kelas, atau mata pelajaran tidak valid.'); }
+        $dup = $pdo->prepare('SELECT id FROM guru_mapels WHERE user_id=? AND kelas_id=? AND mapel_id=?');
+        $dup->execute([$_POST['user_id'], $_POST['kelas_id'], $_POST['mapel_id']]);
+        if (!$dup->fetchColumn()) { $pdo->prepare("INSERT INTO guru_mapels (user_id, kelas_id, mapel_id) VALUES (?,?,?)")->execute([$_POST['user_id'], $_POST['kelas_id'], $_POST['mapel_id']]); }
+        setFlash("Penugasan Guru Mata Pelajaran berhasil disimpan!");
+        header("Location: ?page=users"); exit;
+    }
+
+    if ($act === 'add_kelas' && ($currentUser['role'] ?? '') === 'admin') {
+        if (!in_array($_POST['fase'] ?? '', ['A','B','C','D','E','F'], true) || trim((string)($_POST['nama_kelas'] ?? '')) === '') { http_response_code(422); exit('Nama kelas dan fase wajib valid.'); }
+        $pdo->prepare("INSERT INTO kelas (nama_kelas, fase, wali_kelas, nip_wali) VALUES (?,?,?,?)")
+            ->execute([strtoupper($_POST['nama_kelas']), $_POST['fase'], 'Belum Ditentukan', '-']);
+        setFlash("Rombel Kelas berhasil ditambahkan!");
+        header("Location: ?page=kelas"); exit;
+    }
+
+    if ($act === 'import_santri_csv' && $currentUser['role'] === 'admin') {
+        $kelasId = validInt($_POST['kelas_id'] ?? null);
+        if (!$kelasId) { http_response_code(422); exit('Kelas tujuan tidak valid.'); }
+        if (!isset($_FILES['file_csv']) || $_FILES['file_csv']['error'] !== UPLOAD_ERR_OK || !is_uploaded_file($_FILES['file_csv']['tmp_name']) || strtolower(pathinfo($_FILES['file_csv']['name'], PATHINFO_EXTENSION)) !== 'csv' || $_FILES['file_csv']['size'] > 5*1024*1024) {
+            http_response_code(422); exit('File CSV tidak valid atau melebihi 5 MB.');
+        }
+        $classCheck = $pdo->prepare('SELECT id FROM kelas WHERE id=?'); $classCheck->execute([$kelasId]);
+        if (!$classCheck->fetchColumn()) { http_response_code(422); exit('Kelas tujuan tidak ditemukan.'); }
+        $handle = fopen($_FILES['file_csv']['tmp_name'], 'r');
+        if (!$handle) { http_response_code(422); exit('File CSV tidak dapat dibaca.'); }
+        $header = fgetcsv($handle, 4096, ',');
+        $expected = ['nis','nisn','nama_lengkap','jenis_kelamin','tempat_lahir','tanggal_lahir','kamar_asrama'];
+        $normalizedHeader = array_map(static fn($v) => strtolower(trim((string)$v)), $header ?: []);
+        if ($normalizedHeader !== $expected) { fclose($handle); http_response_code(422); exit('Header CSV tidak sesuai template. Unduh template terbaru terlebih dahulu.'); }
+        $pdo->beginTransaction();
+        try {
+            $rowNum = 1; $imported = 0; $skipped = 0;
+            $stmt = $pdo->prepare('INSERT INTO santris (kelas_id,nis,nisn,nama_lengkap,jenis_kelamin,tempat_lahir,tanggal_lahir,kamar_asrama) VALUES (?,?,?,?,?,?,?,?)');
+            while (($data = fgetcsv($handle, 4096, ',')) !== false) {
+                $rowNum++;
+                if (count($data) === 1 && trim((string)$data[0]) === '') { continue; }
+                if (count($data) < 7) { $skipped++; continue; }
+                $nis=trim((string)$data[0]); $nisn=trim((string)$data[1]); $name=trim((string)$data[2]);
+                $gender=strtoupper(trim((string)$data[3])); $birthDate=trim((string)$data[5]);
+                if ($name === '' || strlen($name) > 600 || !in_array($gender,['L','P'],true) || strlen($nis)>120 || strlen($nisn)>120 || ($birthDate !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/',$birthDate))) { $skipped++; continue; }
+                $duplicateCheck = $pdo->prepare("SELECT 1 FROM santris WHERE kelas_id=? AND ((?<>'' AND nis=?) OR (?<>'' AND nisn=?)) LIMIT 1");
+                $duplicateCheck->execute([$kelasId,$nis,$nis,$nisn,$nisn]);
+                if ($duplicateCheck->fetchColumn()) { $skipped++; continue; }
+                $stmt->execute([$kelasId,$nis,$nisn,strtoupper($name),$gender,trim((string)$data[4]),$birthDate,trim((string)$data[6])]);
+                $imported++;
+            }
+            fclose($handle); $pdo->commit();
+            setFlash("Import selesai: {$imported} santri berhasil, {$skipped} baris dilewati karena tidak valid.");
+        } catch (Throwable $e) {
+            if (is_resource($handle)) fclose($handle);
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            error_log('CSV import failed: '.$e->getMessage()); http_response_code(422); exit('Import dibatalkan karena terjadi kesalahan. Tidak ada data yang disimpan.');
+        }
+        header('Location: ?page=kelas&kelas_id=' . $kelasId); exit;
+    }
+
+    if ($act === 'add_tp') {
+        requireRole(['admin']);
+        $mapelId = validInt($_POST['mapel_id'] ?? null); $urutan = validInt($_POST['urutan_atp'] ?? null); $fase = (string)($_POST['fase'] ?? '');
+        if (!$mapelId || !$urutan || !in_array($fase,['A','B','C','D','E','F'],true) || trim((string)($_POST['deskripsi_tp'] ?? '')) === '') { http_response_code(422); exit('Data TP tidak valid.'); }
+        $desc = lcfirst(trim((string)$_POST['deskripsi_tp'], ". "));
+        $pdo->prepare("INSERT INTO tujuan_pembelajarans (mapel_id, fase, urutan_atp, kode_tp, elemen_cp, deskripsi_tp) VALUES (?,?,?,?,?,?)")
+            ->execute([$mapelId, $fase, $urutan, strtoupper(postText('kode_tp',30)), postText('elemen_cp',500), $desc]);
+        setFlash("Tujuan Pembelajaran (TP) & ATP berhasil disimpan!");
+        header("Location: ?page=tp&mapel_id={$_POST['mapel_id']}&fase={$_POST['fase']}"); exit;
+    }
+
+    if ($act === 'save_nilai_tp') {
+        requireRole(['admin', 'guru_mapel']);
+        $mapelId = validInt($_POST['mapel_id'] ?? null);
+        $kelasId = validInt($_POST['kelas_id'] ?? null);
+        if (!$mapelId || !$kelasId) { http_response_code(422); exit('Kelas atau mata pelajaran tidak valid.'); }
+        if (($currentUser['role'] ?? '') === 'guru_mapel') {
+            $check = $pdo->prepare('SELECT 1 FROM guru_mapels WHERE user_id=? AND kelas_id=? AND mapel_id=?');
+            $check->execute([$currentUser['id'], $kelasId, $mapelId]);
+            if (!$check->fetchColumn()) { http_response_code(403); exit('Anda tidak ditugaskan mengajar kelas dan mata pelajaran ini.'); }
+        }
+        $classCheck = $pdo->prepare('SELECT fase FROM kelas WHERE id=?');
+        $classCheck->execute([$kelasId]);
+        $kelasData = $classCheck->fetch();
+        if (!$kelasData) { http_response_code(422); exit('Kelas tidak ditemukan.'); }
+        $tpStmt = $pdo->prepare('SELECT * FROM tujuan_pembelajarans WHERE mapel_id=? AND fase=?');
+        $tpStmt->execute([$mapelId, $kelasData['fase']]);
+        $tpRows = $tpStmt->fetchAll();
+        $tpMap = [];
+        foreach ($tpRows as $r) $tpMap[$r['id']] = $r['deskripsi_tp'];
+
+        $pdo->beginTransaction();
+        try {
+        $postedScores = $_POST['skor_tp'] ?? [];
+        if (!is_array($postedScores) || count($postedScores) > 1000) { throw new RuntimeException('Struktur nilai tidak valid.'); }
+        foreach ($postedScores as $santriId => $scores) {
+            $santriId = validInt($santriId);
+            if (!$santriId || !is_array($scores)) continue;
+            $santriStmt = $pdo->prepare('SELECT nama_lengkap FROM santris WHERE id=? AND kelas_id=?');
+            $santriStmt->execute([$santriId, $kelasId]);
+            $santri = $santriStmt->fetch();
+            if (!$santri) continue;
+            $valid = [];
+            foreach ($scores as $tpId => $val) {
+                if ($val === '') {
+                    $emptyTpId = validInt($tpId);
+                    if ($emptyTpId && isset($tpMap[$emptyTpId])) { $pdo->prepare('DELETE FROM nilai_detail_tps WHERE santri_id=? AND tp_id=?')->execute([$santriId, $emptyTpId]); }
+                    continue;
+                }
+                if ($val !== '') {
+                    $tpId = validInt($tpId);
+                    if (!$tpId || !isset($tpMap[$tpId]) || !is_numeric($val) || !is_finite((float)$val) || (float)$val < 0 || (float)$val > 100) { throw new RuntimeException('Nilai harus angka 0 sampai 100 dan TP harus sesuai kelas.'); }
+                    $num = (float)$val;
+                    $valid[$tpId] = $num;
+                    $pdo->prepare("INSERT INTO nilai_detail_tps (santri_id, tp_id, skor_tp) VALUES (?,?,?) ON CONFLICT(santri_id, tp_id) DO UPDATE SET skor_tp=excluded.skor_tp")
+                        ->execute([$santriId, $tpId, $num]);
+                }
+            }
+            if (count($valid) > 0) {
+                $nilaiAkhir = round(array_sum($valid) / count($valid));
+                arsort($valid); $maxTpId = array_key_first($valid);
+                asort($valid);  $minTpId = array_key_first($valid); $minScore = $valid[$minTpId];
+
+                $descBaik = "Ananda {$santri['nama_lengkap']} menunjukkan capaian terbaik pada {$tpMap[$maxTpId]}.";
+                $descBimbingan = ($maxTpId !== $minTpId && $minScore < 80)
+                    ? "Ananda {$santri['nama_lengkap']} perlu pendampingan lebih lanjut dalam {$tpMap[$minTpId]}."
+                    : (($maxTpId !== $minTpId) ? "Ananda {$santri['nama_lengkap']} juga telah menguasai kompetensi dalam {$tpMap[$minTpId]}." : "");
+
+                $pdo->prepare("INSERT INTO nilais (santri_id, mapel_id, nilai_akhir, deskripsi_tercapai, deskripsi_bimbingan) VALUES (?,?,?,?,?) ON CONFLICT(santri_id, mapel_id) DO UPDATE SET nilai_akhir=excluded.nilai_akhir, deskripsi_tercapai=excluded.deskripsi_tercapai, deskripsi_bimbingan=excluded.deskripsi_bimbingan")
+                    ->execute([$santriId, $mapelId, $nilaiAkhir, $descBaik, $descBimbingan]);
+            } else {
+                $pdo->prepare('DELETE FROM nilais WHERE santri_id=? AND mapel_id=?')->execute([$santriId, $mapelId]);
+            }
+        }
+        $pdo->commit();
+        } catch (Throwable $e) { if ($pdo->inTransaction()) $pdo->rollBack(); error_log('Save scores failed: ' . $e->getMessage()); http_response_code(500); exit('Nilai gagal disimpan. Silakan periksa data.'); }
+        setFlash("Nilai TP & Deskripsi Capaian Kompetensi Rapor berhasil disimpan!");
+        header("Location: ?page=input_nilai&kelas_id={$kelasId}&mapel_id={$mapelId}"); exit;
+    }
+
+    if ($act === 'save_ponpes_wali') {
+        requireRole(['admin', 'wali_kelas', 'musyrif']);
+        $kelasId = validInt($_POST['kelas_id'] ?? null);
+        if (!$kelasId) { http_response_code(422); exit('Kelas tidak valid.'); }
+        if (($currentUser['role'] ?? '') === 'wali_kelas' && (int)$currentUser['kelas_id'] !== $kelasId) { http_response_code(403); exit('Anda hanya dapat mengisi data kelas perwalian.'); }
+        $classExists = $pdo->prepare('SELECT 1 FROM kelas WHERE id=?'); $classExists->execute([$kelasId]); if (!$classExists->fetchColumn()) { http_response_code(404); exit('Kelas tidak ditemukan.'); }
+        $pdo->beginTransaction();
+        try {
+        $ponpesRows = $_POST['ponpes'] ?? [];
+        if (!is_array($ponpesRows) || count($ponpesRows) > 1000) { throw new RuntimeException('Data kepesantrenan tidak valid.'); }
+        foreach ($ponpesRows as $santriId => $d) {
+            $santriId = validInt($santriId);
+            if (!$santriId || !is_array($d)) continue;
+            $belongs = $pdo->prepare('SELECT 1 FROM santris WHERE id=? AND kelas_id=?');
+            $belongs->execute([$santriId, $kelasId]);
+            if (!$belongs->fetchColumn()) continue;
+            foreach (['sakit','izin','alpha'] as $attendance) {
+                if (!isset($d[$attendance]) || !ctype_digit((string)$d[$attendance]) || (int)$d[$attendance] > 365) { throw new RuntimeException('Jumlah absensi harus 0 sampai 365.'); }
+            }
+            $pdo->prepare("INSERT INTO nilai_ponpes (santri_id, capaian_tahfidz, predikat_tahfidz, akhlak_asrama, ibadah_ubudiyah, sakit, izin, alpha, catatan, p5ra_tema, p5ra_judul, p5ra_nilai_rahmatan, p5ra_predikat, p5ra_catatan)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(santri_id) DO UPDATE SET
+                capaian_tahfidz=excluded.capaian_tahfidz, predikat_tahfidz=excluded.predikat_tahfidz,
+                akhlak_asrama=excluded.akhlak_asrama, ibadah_ubudiyah=excluded.ibadah_ubudiyah,
+                sakit=excluded.sakit, izin=excluded.izin, alpha=excluded.alpha, catatan=excluded.catatan,
+                p5ra_tema=excluded.p5ra_tema, p5ra_judul=excluded.p5ra_judul, p5ra_nilai_rahmatan=excluded.p5ra_nilai_rahmatan,
+                p5ra_predikat=excluded.p5ra_predikat, p5ra_catatan=excluded.p5ra_catatan")
+                ->execute([
+                    $santriId, $d['tahfidz'], $d['predikat_tahfidz'], $d['akhlak'], $d['ubudiyah'],
+                    (int)$d['sakit'], (int)$d['izin'], (int)$d['alpha'], $d['catatan'],
+                    $_POST['p5ra_tema'], $_POST['p5ra_judul'], $_POST['p5ra_nilai_rahmatan'],
+                    $d['p5ra_predikat'], $d['p5ra_catatan']
+                ]);
+        }
+        $pdo->commit();
+        } catch (Throwable $e) { if ($pdo->inTransaction()) $pdo->rollBack(); error_log('Save pesantren data failed: ' . $e->getMessage()); http_response_code(422); exit('Data kepesantrenan gagal disimpan. Periksa isian kembali.'); }
+        setFlash("Data Tahfidz, Akhlak Asrama, Absensi & P5RA berhasil disimpan!");
+        header("Location: ?page=ponpes_wali&kelas_id=" . $kelasId); exit;
+    }
+
+    if ($act === 'update_sekolah' && $currentUser['role'] === 'admin') {
+        $npsn = postText('npsn', 8, true); $semester = (string)($_POST['semester'] ?? '');
+        $tanggal = postText('tanggal_rapor', 10, true);
+        if (!preg_match('/^[0-9]{8}$/', $npsn) || !in_array($semester,['Ganjil','Genap'],true) || !preg_match('/^\d{4}-\d{2}-\d{2}$/',$tanggal)) { http_response_code(422); exit('NPSN, semester, atau tanggal rapor tidak valid.'); }
+        $pdo->prepare("UPDATE sekolah SET nama_madrasah=?, npsn=?, nsm=?, alamat=?, kabupaten_kota=?, provinsi=?, kepala_madrasah=?, nip_kepala=?, tahun_ajaran=?, semester=?, tanggal_rapor=? WHERE id=?")
+            ->execute([strtoupper(postText('nama_madrasah',200,true)), $npsn, postText('nsm',30), postText('alamat',500), postText('kabupaten_kota',100), postText('provinsi',100), postText('kepala_madrasah',150), postText('nip_kepala',50), postText('tahun_ajaran',20,true), $semester, $tanggal, $sekolah['id']]);
+        setFlash("Profil Sekolah & Kepala Sekolah berhasil diperbarui!");
+        header("Location: ?page=pengaturan"); exit;
+    }
+    $knownActions = ['add_user','assign_mapel','add_kelas','import_santri_csv','add_tp','save_nilai_tp','save_ponpes_wali','update_sekolah'];
+    if (!in_array($act, $knownActions, true)) { http_response_code(400); exit('Aksi tidak dikenal.'); }
+}
+
+// Download Template CSV Santri & Backup Database
+if ($page === 'download_template') {
+    header('Content-Type: text/csv');
+    header('Content-Disposition: attachment; filename="Template_Santri_Per_Kelas.csv"');
+    echo "nis,nisn,nama_lengkap,jenis_kelamin,tempat_lahir,tanggal_lahir,kamar_asrama\n";
+    echo "2607001,0134567890,MUHAMMAD FATIH AL-GHAZALI,L,Semarang,2013-05-14,Asrama Abu Bakar 01\n";
+    echo "2607002,0134567891,AISYAH HUMAIRA PUTRI,P,Demak,2013-08-20,Asrama Khadijah 02\n";
+    exit;
+}
+
+if ($page === 'backup_db' && ($currentUser['role'] ?? '') === 'admin') {
+    $pdo->exec('PRAGMA wal_checkpoint(FULL)');
+    header('Content-Type: application/octet-stream');
+    header('Content-Disposition: attachment; filename="Backup_eRapor_' . $sekolah['npsn'] . '_' . date('Ymd_His') . '.sqlite"');
+    readfile($dbFile);
+    exit;
+}
+
+// =========================================================================
+// 3. HALAMAN CETAK RAPOR STANDAR e-RAPOR 2025.2 + PONPES (PRINT / PDF)
+// =========================================================================
+// Cetak gabungan satu kelas: satu dokumen berisi rapor tiap santri.
+if ($page === 'cetak_kelas') {
+    $kelasId = validInt($_GET['kelas_id'] ?? null);
+    if (!$kelasId) { http_response_code(400); exit('Kelas belum dipilih.'); }
+    if (($currentUser['role'] ?? '') === 'wali_kelas' && (int)$currentUser['kelas_id'] !== $kelasId) { http_response_code(403); exit('Anda hanya dapat mencetak rapor kelas perwalian.'); }
+    $kelasStmt = $pdo->prepare('SELECT * FROM kelas WHERE id=?');
+    $kelasStmt->execute([$kelasId]);
+    $kelasPrint = $kelasStmt->fetch();
+    if (!$kelasPrint) { http_response_code(404); exit('Kelas tidak ditemukan.'); }
+    $countStmt = $pdo->prepare('SELECT COUNT(*) FROM santris WHERE kelas_id=?');
+    $countStmt->execute([$kelasId]);
+    $jumlahCetak = (int)$countStmt->fetchColumn();
+    if ($jumlahCetak < 1) { exit('Belum ada santri pada kelas ini.'); }
+    $santriStmt = $pdo->prepare('SELECT id FROM santris WHERE kelas_id=? ORDER BY nama_lengkap');
+    $santriStmt->execute([$kelasId]);
+    $printIds = $santriStmt->fetchAll(PDO::FETCH_COLUMN);
+    ?>
+    <!DOCTYPE html><html lang="id"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Cetak Rapor Kelas <?= h($kelasPrint['nama_kelas']) ?></title>
+    <style>body{font-family:system-ui;margin:0;background:#e2e8f0}.toolbar{position:sticky;top:0;background:#064e3b;color:white;padding:12px 18px;z-index:5;display:flex;gap:12px;align-items:center;justify-content:space-between}.toolbar button{padding:10px 16px;background:#f59e0b;border:0;border-radius:6px;font-weight:bold;cursor:pointer}.sheet{background:white;margin:12px auto;max-width:1000px;padding:8px}iframe{display:block;width:100%;border:0;min-height:1700px;background:white}@media print{body{background:white}.toolbar{display:none}.sheet{margin:0;padding:0;max-width:none;break-after:page;page-break-after:always}iframe{width:100%;break-after:page;page-break-after:always}}</style></head><body>
+    <div class="toolbar"><div><strong>Rapor Kelas <?= h($kelasPrint['nama_kelas']) ?></strong><br><small><?= $jumlahCetak ?> santri · <?= h($sekolah['tahun_ajaran']) ?> · <?= h($sekolah['semester']) ?></small></div><button onclick="window.print()">Cetak / Simpan PDF Gabungan</button></div>
+    <?php foreach ($printIds as $sid): ?><div class="sheet"><iframe title="Rapor santri" src="?page=cetak_rapor&santri_id=<?= (int)$sid ?>" onload="try{this.style.height=(this.contentDocument.body.scrollHeight+20)+'px'}catch(e){}"></iframe></div><?php endforeach; ?>
+    <script>window.addEventListener('load',()=>{const frames=[...document.querySelectorAll('iframe')];Promise.all(frames.map(f=>new Promise(resolve=>{if(f.contentDocument?.readyState==='complete')resolve();else f.addEventListener('load',resolve,{once:true})}))).then(()=>{document.title='Rapor Kelas <?= h($kelasPrint['nama_kelas']) ?>';});});</script>
+    </body></html><?php exit;
+}
+
+if ($page === 'cetak_rapor' && isset($_GET['santri_id'])) {
+    $reportId = validInt($_GET['santri_id'] ?? null);
+    $reportStmt = $pdo->prepare('SELECT s.*, k.nama_kelas, k.fase, k.wali_kelas, k.nip_wali FROM santris s JOIN kelas k ON s.kelas_id = k.id WHERE s.id=?');
+    $reportStmt->execute([$reportId]);
+    $santri = $reportStmt->fetch();
+    if (!$santri) { http_response_code(404); exit('Data santri tidak ditemukan.'); }
+    if (($currentUser['role'] ?? '') === 'wali_kelas' && (int)$currentUser['kelas_id'] !== (int)$santri['kelas_id']) { http_response_code(403); exit('Anda tidak memiliki akses ke rapor kelas ini.'); }
+    if (($currentUser['role'] ?? '') === 'guru_mapel') {
+        $access = $pdo->prepare('SELECT 1 FROM guru_mapels WHERE user_id=? AND kelas_id=? LIMIT 1');
+        $access->execute([$currentUser['id'], $santri['kelas_id']]);
+        if (!$access->fetchColumn()) { http_response_code(403); exit('Anda tidak memiliki akses ke rapor kelas ini.'); }
+    }
+    $nilaiStmt = $pdo->prepare('SELECT n.*, m.nama_mapel, m.kelompok FROM nilais n JOIN mapels m ON n.mapel_id = m.id WHERE n.santri_id = ? ORDER BY m.urutan');
+    $nilaiStmt->execute([$santri['id']]);
+    $nilais = $nilaiStmt->fetchAll();
+    $ponpesStmt = $pdo->prepare('SELECT * FROM nilai_ponpes WHERE santri_id=?');
+    $ponpesStmt->execute([$santri['id']]);
+    $ponpes = $ponpesStmt->fetch();
+
+    $grouped = [];
+    foreach ($nilais as $n) $grouped[$n['kelompok']][] = $n;
+    ?>
+    <!DOCTYPE html>
+    <html lang="id">
+    <head>
+        <meta charset="UTF-8">
+        <title>Rapor <?= htmlspecialchars($santri['nama_lengkap']) ?></title>
+        <style>
+            body { font-family: 'Times New Roman', serif; font-size: 10.5pt; line-height: 1.25; margin: 18px; color: #000; }
+            .school-head { display:flex; align-items:center; gap:14px; border-bottom:2px solid #000; padding-bottom:8px; margin-bottom:12px; }
+            .school-mark { width:68px; height:68px; border:1px solid #999; display:flex; align-items:center; justify-content:center; font:9pt sans-serif; text-align:center; color:#555; flex:0 0 68px; }
+            .school-info { flex:1; text-align:center; font-size:10pt; }
+            .school-info strong { font-size:12pt; }
+            .report-end { break-inside:avoid; page-break-inside:avoid; margin-top:16px; }
+            .signatures { width:100%; text-align:center; margin-top:24px; border-collapse:collapse; }
+            .signatures td { width:33.33%; vertical-align:top; padding:4px; }
+            .no-print { background: #065f46; color: #fff; padding: 10px 20px; margin-bottom: 20px; border-radius: 6px; display: flex; justify-content: space-between; align-items: center; font-family: sans-serif; }
+            .btn-print { background: #f59e0b; color: #000; border: none; padding: 8px 16px; font-weight: bold; border-radius: 4px; cursor: pointer; }
+            @page { size:A4 portrait; margin:14mm 13mm; }
+            @media print { .no-print { display: none !important; } body { margin: 0; } .page-break { break-before:page; page-break-before:always; } table { break-inside:auto; } tr { break-inside:avoid; page-break-inside:avoid; } }
+            .title { text-align: center; font-weight: bold; font-size: 13pt; margin-bottom: 14px; }
+            table { width: 100%; border-collapse: collapse; margin-bottom: 12px; }
+            .identitas td { padding: 2px 4px; vertical-align: top; }
+            .grid th, .grid td { border: 1px solid #000; padding: 5px 6px; vertical-align: top; }
+            .grid th { background: #e5e7eb; text-align: center; }
+            .group-row { background: #f3f4f6; font-weight: bold; }
+            .center { text-align: center; }
+        </style>
+    </head>
+    <body>
+        <div class="no-print">
+            <span><strong>Pratinjau Cetak Rapor Standar e-Rapor 2025.2 + Kepesantrenan</strong></span>
+            <button class="btn-print" onclick="window.print()">Cetak / Simpan sebagai PDF</button>
+        </div>
+
+        <div class="school-head">
+            <div class="school-mark">LOGO<br>MADRASAH</div>
+            <div class="school-info"><strong><?= htmlspecialchars($sekolah['nama_madrasah']) ?></strong><br><?= htmlspecialchars($sekolah['alamat']) ?>, <?= htmlspecialchars($sekolah['kabupaten_kota']) ?>, <?= htmlspecialchars($sekolah['provinsi']) ?><br>NPSN: <?= htmlspecialchars($sekolah['npsn']) ?><?= !empty($sekolah['nsm']) ? ' · NSM: '.htmlspecialchars($sekolah['nsm']) : '' ?></div>
+        </div>
+        <div class="title">LAPORAN HASIL BELAJAR (RAPOR)<br>SEMESTER <?= strtoupper(htmlspecialchars($sekolah['semester'])) ?> · TAHUN AJARAN <?= htmlspecialchars($sekolah['tahun_ajaran']) ?></div>
+
+        <!-- Identitas peserta didik hanya dicetak sekali pada halaman pertama laporan. -->
+        <table class="identitas">
+            <tr>
+                <td width="18%">Nama Peserta Didik</td><td width="2%">:</td><td width="42%"><strong><?= htmlspecialchars($santri['nama_lengkap']) ?></strong></td>
+                <td width="16%">Kelas</td><td width="2%">:</td><td width="20%"><?= htmlspecialchars($santri['nama_kelas']) ?></td>
+            </tr>
+            <tr>
+                <td>NIS / NISN</td><td>:</td><td><?= htmlspecialchars($santri['nis']) ?> / <?= htmlspecialchars($santri['nisn']) ?></td>
+                <td>Fase</td><td>:</td><td><?= htmlspecialchars($santri['fase']) ?></td>
+            </tr>
+            <tr>
+                <td>Nama Sekolah</td><td>:</td><td><?= htmlspecialchars($sekolah['nama_madrasah']) ?></td>
+                <td>Semester</td><td>:</td><td><?= $sekolah['semester'] === 'Ganjil' ? '1 (Ganjil)' : '2 (Genap)' ?></td>
+            </tr>
+            <tr>
+                <td>NPSN / NSM</td><td>:</td><td><?= htmlspecialchars($sekolah['npsn']) ?> / <?= htmlspecialchars($sekolah['nsm'] ?: '-') ?></td>
+                <td>Tahun Pelajaran</td><td>:</td><td><?= htmlspecialchars($sekolah['tahun_ajaran']) ?></td>
+            </tr>
+            <tr>
+                <td>Alamat Sekolah</td><td>:</td><td colspan="4"><?= htmlspecialchars($sekolah['alamat']) ?>, <?= htmlspecialchars($sekolah['kabupaten_kota']) ?></td>
+            </tr>
+        </table>
+
+        <table class="grid">
+            <thead>
+                <tr>
+                    <th width="5%">No</th>
+                    <th width="28%">Mata Pelajaran</th>
+                    <th width="10%">Nilai Angka</th>
+                    <th width="10%">Predikat</th>
+                    <th width="47%">Keterangan Capaian</th>
+                </tr>
+            </thead>
+            <tbody>
+                <?php
+                $labels = [
+                    'B_PAI_ARAB' => 'A. Kelompok Mata Pelajaran Pendidikan Agama Islam dan Bahasa Arab',
+                    'A_UMUM'     => 'B. Kelompok Mata Pelajaran Umum',
+                    'D_DINIYAH'  => 'C. Muatan Lokal Kepesantrenan (Madrasah Diniyah)'
+                ];
+                foreach ($labels as $k => $label):
+                    if (!empty($grouped[$k])): ?>
+                        <tr class="group-row"><td colspan="5"><?= $label ?></td></tr>
+                        <?php foreach ($grouped[$k] as $idx => $item): ?>
+                        <tr>
+                            <td class="center"><?= $idx + 1 ?></td>
+                            <td><?= htmlspecialchars($item['nama_mapel']) ?></td>
+                            <td class="center"><strong><?= number_format((float)$item['nilai_akhir'], 0) ?></strong></td>
+                            <td class="center"><strong><?php $score=(float)$item['nilai_akhir']; echo $score >= 86 ? 'A' : ($score >= 76 ? 'B' : ($score >= 66 ? 'C' : 'D')); ?></strong></td>
+                            <td>
+                                <?= htmlspecialchars($item['deskripsi_tercapai']) ?>
+                                <?php if (!empty($item['deskripsi_bimbingan'])): ?>
+                                    <br><em><?= htmlspecialchars($item['deskripsi_bimbingan']) ?></em>
+                                <?php endif; ?>
+                            </td>
+                        </tr>
+                        <?php endforeach;
+                    endif;
+                endforeach; ?>
+            </tbody>
+        </table>
+
+        <strong>D. Capaian Tahfidz Al-Qur'an & Karakter Kepesantrenan</strong>
+        <table class="grid" style="margin-top: 5px;">
+            <tr><th width="30%">Aspek Penilaian</th><th width="20%">Predikat</th><th width="50%">Capaian / Keterangan</th></tr>
+            <tr><td>Tahfidz Al-Qur'an</td><td class="center"><strong><?= htmlspecialchars($ponpes['predikat_tahfidz'] ?? '-') ?></strong></td><td><?= htmlspecialchars($ponpes['capaian_tahfidz'] ?? '-') ?></td></tr>
+            <tr><td>Akhlak & Adab Asrama</td><td class="center"><?= htmlspecialchars($ponpes['akhlak_asrama'] ?? '-') ?></td><td>Kedisiplinan tata tertib pondok pesantren dan pergaulan.</td></tr>
+            <tr><td>Ibadah & Ubudiyah</td><td class="center"><?= htmlspecialchars($ponpes['ibadah_ubudiyah'] ?? '-') ?></td><td>Pelaksanaan shalat berjamaah dan amaliyah harian santri.</td></tr>
+        </table>
+
+        <div class="page-break"></div>
+        <div class="title">CAPAIAN PROJEK PENGUATAN PROFIL PELAJAR PANCASILA<br>DAN RAHMATAN LIL ALAMIN (P5RA)</div>
+        <table class="grid">
+            <thead>
+                <tr><th>No</th><th>Tema & Judul Projek</th><th>Nilai Rahmatan lil Alamin</th><th>Capaian</th><th>Catatan Proses</th></tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td class="center">1</td>
+                    <td><strong><?= htmlspecialchars($ponpes['p5ra_tema'] ?? 'Kearifan Lokal & Hidup Berkelanjutan') ?></strong><br><?= htmlspecialchars($ponpes['p5ra_judul'] ?? 'Pesantren Hijau Berbasis Ekoteologi') ?></td>
+                    <td class="center"><?= htmlspecialchars($ponpes['p5ra_nilai_rahmatan'] ?? 'Ta\'addub & Qudwah') ?></td>
+                    <td class="center"><strong><?= htmlspecialchars($ponpes['p5ra_predikat'] ?? 'BSH') ?></strong></td>
+                    <td><?= htmlspecialchars($ponpes['p5ra_catatan'] ?? 'Ananda menunjukkan kerja sama dan kepedulian yang baik selama projek berlangsung.') ?></td>
+                </tr>
+            </tbody>
+        </table>
+        <p style="font-size: 9pt;"><strong>Keterangan Predikat:</strong> MB = Mulai Berkembang | SB = Sedang Berkembang | BSH = Berkembang Sesuai Harapan | SAB = Sangat Berkembang</p>
+
+        <section class="report-end">
+            <div class="title">REKAP KEHADIRAN, PREDIKAT DAN PENGESAHAN</div>
+            <table class="grid">
+                <tr><th colspan="2">Rekap Kehadiran</th><th>Predikat Akhir</th></tr>
+                <tr><td>Sakit</td><td class="center"><?= (int)($ponpes['sakit'] ?? 0) ?> hari</td><td rowspan="3" class="center"><strong><?= htmlspecialchars($ponpes['p5ra_predikat'] ?? '—') ?></strong><br><small>Predikat projek / kepesantrenan</small></td></tr>
+                <tr><td>Izin</td><td class="center"><?= (int)($ponpes['izin'] ?? 0) ?> hari</td></tr>
+                <tr><td>Tanpa keterangan</td><td class="center"><?= (int)($ponpes['alpha'] ?? 0) ?> hari</td></tr>
+            </table>
+            <table class="grid"><tr><th>Catatan Wali Kelas / Musyrif</th></tr><tr><td><?= htmlspecialchars($ponpes['catatan'] ?? '—') ?></td></tr></table>
+            <table class="signatures">
+                <tr>
+                    <td>Mengetahui,<br>Kepala Madrasah<br><br><br><br><strong><u><?= htmlspecialchars($sekolah['kepala_madrasah']) ?></u></strong><br>NIP. <?= htmlspecialchars($sekolah['nip_kepala'] ?: '—') ?></td>
+                    <td><?= htmlspecialchars($sekolah['kabupaten_kota']) ?>, <?= h(date('d-m-Y', strtotime($sekolah['tanggal_rapor']))) ?><br>Wali Kelas<br><br><br><br><strong><u><?= htmlspecialchars($santri['wali_kelas'] ?: '—') ?></u></strong><br>NIP. <?= htmlspecialchars($santri['nip_wali'] ?: '—') ?></td>
+                    <td>Mengetahui,<br>Orang Tua / Wali<br><br><br><br>( ..................................... )</td>
+                </tr>
+            </table>
+        </section>
+    </body>
+    </html>
+    <?php exit;
+}
+?>
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>e-Rapor 2025.2 Terpadu Pondok Pesantren</title>
+    <style>
+        *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
+        body{margin:0;background:#f1f5f9;color:#1e293b}
+        .wrap{display:flex;min-height:100vh}
+        @media(max-width:800px){.wrap{display:block}.sidebar{width:100%}.sidebar>div:nth-child(2){display:flex;flex-wrap:wrap;gap:4px}.main{padding:14px}.grid2{grid-template-columns:1fr}.card{padding:14px}table{display:block;overflow-x:auto;white-space:normal}}
+        .sidebar{width:250px;background:#064e3b;color:#fff;display:flex;flex-direction:column}
+        .sidebar h1{font-size:18px;margin:0}
+        .sidebar a{display:block;color:#d1fae5;text-decoration:none;padding:9px 12px;border-radius:6px;margin-bottom:4px;font-size:13px}
+        .sidebar a:hover,.sidebar a.active{background:#047857;color:#fff;font-weight:bold}
+        .main{flex:1;padding:24px;overflow-x:auto}
+        .card{background:#fff;border-radius:8px;padding:20px;box-shadow:0 1px 3px rgba(0,0,0,.1);margin-bottom:20px}
+        .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:20px}
+        input,select,textarea{width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:6px;margin-top:4px;margin-bottom:10px;font-size:13px}
+        label{font-size:12px;font-weight:bold;color:#475569;text-transform:uppercase}
+        .btn{background:#047857;color:#fff;border:none;padding:10px 16px;border-radius:6px;font-weight:bold;cursor:pointer;font-size:13px;text-decoration:none;display:inline-block}
+        .btn:hover{background:#065f46}
+        .btn-amber{background:#d97706}.btn-red{background:#dc2626;width:100%;text-align:center}
+        table{width:100%;border-collapse:collapse;font-size:13px}
+        th,td{padding:10px;border-bottom:1px solid #e2e8f0;text-align:left}
+        th{background:#f8fafc;font-size:11px;text-transform:uppercase;color:#475569}
+        .badge{background:#d1fae5;color:#065f46;padding:3px 8px;border-radius:4px;font-weight:bold;font-size:11px}
+        .alert{padding:12px;border-radius:6px;margin-bottom:16px;font-size:13px;background:#d1fae5;color:#065f46;border-left:4px solid #059669}
+        .alert-err{background:#fee2e2;color:#991b1b;border-left-color:#dc2626}
+        .center-box{max-width:650px;margin:40px auto;background:#fff;border-radius:12px;overflow:hidden;box-shadow:0 10px 25px rgba(0,0,0,.1)}
+        .box-head{background:#065f46;color:#fff;padding:24px;text-align:center}
+    </style>
+</head>
+<body>
+
+<?php if ($page === 'install'): ?>
+<!-- HALAMAN 1: WIZARD INSTALASI MANDIRI PER SEKOLAH -->
+<div class="center-box">
+    <div class="box-head">
+        <h1 style="margin:0;font-size:22px">Wizard Instalasi e-Rapor 2025.2</h1>
+        <p style="margin:6px 0 0;font-size:13px;color:#a7f3d0">Registrasi Mandiri Satuan Pendidikan dan Pondok Pesantren</p>
+    </div>
+    <form method="POST" action="?page=install" style="padding:24px">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+        <h3>1. Identitas Satuan Pendidikan (NPSN)</h3>
+        <div class="grid2">
+            <div><label>Jenjang</label><select name="jenjang" required><option value="RA">RA</option><option value="MI">MI</option><option value="MTs" selected>MTs</option><option value="MA">MA</option><option value="PESANTREN">Pesantren</option></select></div>
+            <div><label>NPSN (8 Digit)</label><input type="text" name="npsn" maxlength="8" required placeholder="20364512"></div>
+        </div>
+        <label>Nama Sekolah / Madrasah</label><input type="text" name="nama_madrasah" required placeholder="MTs AL-HIKMAH PONDOK PESANTREN">
+        <div class="grid2">
+            <div><label>NSM</label><input type="text" name="nsm" placeholder="121233740001"></div>
+            <div><label>Kabupaten / Kota</label><input type="text" name="kabupaten_kota" required placeholder="Kota Semarang"></div>
+            <div><label>Provinsi</label><input type="text" name="provinsi" required placeholder="Jawa Tengah"></div>
+            <div><label>Alamat Lengkap</label><input type="text" name="alamat" required placeholder="Jl. Pesantren No. 1"></div>
+        </div>
+
+        <h3>2. Data Kepala Sekolah & Periode Rapor</h3>
+        <div class="grid2">
+            <div><label>Nama Kepala Sekolah</label><input type="text" name="kepala_madrasah" required placeholder="KH. Ahmad Fauzi, M.Pd."></div>
+            <div><label>NIP / NIY Kepala Sekolah</label><input type="text" name="nip_kepala" placeholder="Opsional"></div>
+            <div><label>Tahun Pelajaran</label><input type="text" name="tahun_ajaran" value="2026/2027" required></div>
+            <div><label>Semester</label><select name="semester"><option>Ganjil</option><option>Genap</option></select></div>
+        </div>
+        <label>Tanggal Pembagian Rapor</label><input type="date" name="tanggal_rapor" value="<?= date('Y-m-d') ?>" required>
+
+        <h3>3. Akun Administrator Sekolah</h3>
+        <div class="grid2">
+            <div><label>Nama Operator</label><input type="text" name="admin_name" required placeholder="Admin Rapor"></div>
+            <div><label>Email Login</label><input type="email" name="admin_email" required placeholder="admin@sekolah.sch.id"></div>
+        </div>
+        <label>Password Admin</label><input type="password" name="admin_password" minlength="8" required placeholder="Minimal 8 karakter">
+
+        <button type="submit" class="btn" style="width:100%;padding:12px;font-size:15px">Instal Aplikasi & Simpan Profil Sekolah</button>
+    </form>
+</div>
+
+<?php elseif ($page === 'home'): ?>
+<!-- HALAMAN PUBLIK SEBELUM LOGIN -->
+<div class="center-box" style="max-width:900px;margin:48px auto">
+  <div class="box-head" style="padding:42px 28px">
+    <div style="font-size:12px;letter-spacing:2px;color:#a7f3d0;font-weight:bold">SISTEM INFORMASI HASIL BELAJAR</div>
+    <h1 style="font-size:30px;margin:12px 0 8px">e-Rapor Terpadu Pesantren</h1>
+    <h2 style="font-size:19px;margin:0"><?= h($sekolah['nama_madrasah']) ?></h2>
+    <p style="color:#a7f3d0;margin:8px 0 0">Tahun Pelajaran <?= h($sekolah['tahun_ajaran']) ?> · Semester <?= h($sekolah['semester']) ?></p>
+  </div>
+  <div style="padding:28px;text-align:center">
+    <p style="max-width:650px;margin:0 auto 22px;color:#475569;line-height:1.7">Platform pengelolaan hasil belajar akademik dan perkembangan kepesantrenan yang terintegrasi untuk admin, guru mata pelajaran, wali kelas, dan musyrif.</p>
+    <a class="btn" style="padding:13px 30px;font-size:15px" href="?page=login">Login Pengguna</a>
+    <div class="grid2" style="text-align:left;margin-top:30px">
+      <div style="background:#f8fafc;padding:18px;border-radius:8px"><strong>Akademik</strong><p style="font-size:13px;color:#64748b;margin-bottom:0">Pengelolaan CP, ATP, TP, nilai, dan capaian kompetensi.</p></div>
+      <div style="background:#f8fafc;padding:18px;border-radius:8px"><strong>Kepesantrenan</strong><p style="font-size:13px;color:#64748b;margin-bottom:0">Catatan tahfidz, akhlak, ubudiyah, kehadiran, dan P5RA.</p></div>
+    </div>
+    <p style="font-size:11px;color:#94a3b8;margin-top:24px">Akses data hanya tersedia bagi pengguna yang memiliki akun dan hak akses.</p>
+  </div>
+</div>
+
+<?php elseif ($page === 'login'): ?>
+<!-- HALAMAN 2: LOGIN MANDIRI SEKOLAH -->
+<div class="center-box" style="max-width:420px;margin-top:80px">
+    <div class="box-head">
+        <span style="background:#047857;padding:4px 10px;border-radius:12px;font-size:11px;font-weight:bold">e-RAPOR 2025.2 • TERPADU PONPES</span>
+        <h2 style="margin:10px 0 4px;font-size:18px"><?= htmlspecialchars($sekolah['nama_madrasah']) ?></h2>
+        <p style="margin:0;font-size:12px;color:#a7f3d0">NPSN: <?= htmlspecialchars($sekolah['npsn']) ?> | TA <?= htmlspecialchars($sekolah['tahun_ajaran']) ?> (<?= htmlspecialchars($sekolah['semester']) ?>)</p>
+    </div>
+    <form method="POST" action="?page=login" style="padding:24px">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+        <?php if ($flash): ?><div class="alert <?= $flash['type']==='error'?'alert-err':'' ?>"><?= htmlspecialchars($flash['msg']) ?></div><?php endif; ?>
+        <label>Email Pengguna</label><input type="email" name="email" required placeholder="admin@sekolah.sch.id">
+        <label>Kata Sandi (Password)</label><input type="password" name="password" required placeholder="••••••••">
+        <button type="submit" class="btn" style="width:100%;padding:12px;margin-top:8px">MASUK KE APLIKASI</button><p style="text-align:center;margin:14px 0 0"><a href="?page=home" style="color:#047857;font-size:12px">Kembali ke halaman depan</a></p>
+    </form>
+</div>
+
+<?php else: ?>
+<!-- HALAMAN 3: DASHBOARD UTAMA TERPROTEKSI -->
+<div class="wrap">
+    <aside class="sidebar">
+        <div style="padding:20px;border-bottom:1px solid #065f46">
+            <h1>e-RAPOR 2025.2</h1>
+            <div style="font-size:12px;color:#a7f3d0;margin-top:4px"><?= htmlspecialchars($sekolah['nama_madrasah']) ?></div>
+            <div style="font-size:11px;color:#6ee7b7">NPSN: <?= htmlspecialchars($sekolah['npsn']) ?></div>
+        </div>
+        <div style="padding:15px;flex:1">
+            <a href="?page=dashboard" class="<?= $page==='dashboard'?'active':'' ?>">Dashboard & Cetak Rapor</a>
+            <?php if ($currentUser['role'] === 'admin'): ?>
+                <div style="font-size:10px;color:#6ee7b7;margin:14px 0 6px 8px;font-weight:bold">MASTER DATA ADMIN</div>
+                <a href="?page=users" class="<?= $page==='users'?'active':'' ?>">Akun Guru & Wali Kelas</a>
+                <a href="?page=kelas" class="<?= $page==='kelas'?'active':'' ?>">Data Kelas & Import Santri</a>
+                <a href="?page=pengaturan" class="<?= $page==='pengaturan'?'active':'' ?>">Profil Sekolah & Backup</a>
+            <?php endif; ?>
+            <?php if (in_array($currentUser['role'], ['admin','guru_mapel'], true)): ?>
+                <div style="font-size:10px;color:#6ee7b7;margin:14px 0 6px 8px;font-weight:bold">KURIKULUM & PENILAIAN</div>
+                <?php if ($currentUser['role'] === 'admin'): ?><a href="?page=tp" class="<?= $page==='tp'?'active':'' ?>">Bank CP, ATP & TP</a><?php endif; ?>
+                <a href="?page=input_nilai" class="<?= $page==='input_nilai'?'active':'' ?>">Input Nilai Berbasis TP</a>
+            <?php endif; ?>
+            <?php if (in_array($currentUser['role'], ['admin','wali_kelas'], true)): ?>
+                <div style="font-size:10px;color:#6ee7b7;margin:14px 0 6px 8px;font-weight:bold">KEPESANTRENAN</div>
+                <a href="?page=ponpes_wali" class="<?= $page==='ponpes_wali'?'active':'' ?>">Tahfidz, Adab & P5RA</a>
+            <?php endif; ?>
+        </div>
+        <div style="padding:15px;border-top:1px solid #065f46;font-size:12px">
+            <strong><?= htmlspecialchars($currentUser['name']) ?></strong>
+            <div style="color:#6ee7b7;text-transform:uppercase;font-size:10px;margin-bottom:10px"><?= str_replace('_',' ',$currentUser['role']) ?></div>
+            <form method="POST" action="?page=logout">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>"><button type="submit" class="btn btn-red">Keluar (Logout)</button></form>
+        </div>
+    </aside>
+
+    <main class="main">
+        <?php if ($flash): ?><div class="alert <?= $flash['type']==='error'?'alert-err':'' ?>"><?= htmlspecialchars($flash['msg']) ?></div><?php endif; ?>
+
+        <?php if ($page === 'dashboard'):
+            if ($currentUser['role'] === 'wali_kelas') {
+                if (!empty($currentUser['kelas_id'])) { $stmt = $pdo->prepare('SELECT s.*, k.nama_kelas FROM santris s JOIN kelas k ON s.kelas_id=k.id WHERE s.kelas_id=? ORDER BY s.nama_lengkap'); $stmt->execute([(int)$currentUser['kelas_id']]); $santris = $stmt->fetchAll(); } else { $santris = []; }
+            } elseif ($currentUser['role'] === 'guru_mapel') {
+                $stmt = $pdo->prepare("SELECT DISTINCT s.*, k.nama_kelas FROM santris s JOIN kelas k ON s.kelas_id=k.id JOIN guru_mapels gm ON gm.kelas_id=k.id WHERE gm.user_id=? ORDER BY k.nama_kelas,s.nama_lengkap");
+                $stmt->execute([$currentUser['id']]); $santris = $stmt->fetchAll();
+            } elseif ($currentUser['role'] === 'musyrif') {
+                $santris = [];
+            } else {
+                $santris = $pdo->query("SELECT s.*, k.nama_kelas FROM santris s JOIN kelas k ON s.kelas_id = k.id ORDER BY k.nama_kelas, s.nama_lengkap")->fetchAll();
+            }
+        ?>
+            <h2>Dashboard Rapor — TA <?= htmlspecialchars($sekolah['tahun_ajaran']) ?> (<?= htmlspecialchars($sekolah['semester']) ?>)</h2>
+            <div class="card">
+                <?php if (in_array($currentUser['role'], ['admin','wali_kelas'], true)):
+                    if ($currentUser['role'] === 'wali_kelas' && $currentUser['kelas_id']) { $kelasCetak = $pdo->query("SELECT * FROM kelas WHERE id=".(int)$currentUser['kelas_id'])->fetchAll(); }
+                    else { $kelasCetak = $pdo->query("SELECT * FROM kelas ORDER BY nama_kelas")->fetchAll(); }
+                ?>
+                <form method="GET" style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;margin-bottom:16px"><input type="hidden" name="page" value="cetak_kelas"><div style="min-width:220px;flex:1"><label>Pilih kelas untuk cetak massal</label><select name="kelas_id" required><?php foreach($kelasCetak as $kc): ?><option value="<?= (int)$kc['id'] ?>"><?= h($kc['nama_kelas']) ?></option><?php endforeach; ?></select></div><button class="btn btn-amber" type="submit" formtarget="_blank">Cetak PDF Gabungan Satu Kelas</button></form>
+                <?php endif; ?>
+                <table>
+                    <thead><tr><th>NIS / NISN</th><th>Nama Santri</th><th>Kelas</th><th>Asrama</th><th>Aksi Rapor</th></tr></thead>
+                    <tbody>
+                        <?php foreach ($santris as $s): ?>
+                        <tr>
+                            <td><?= htmlspecialchars($s['nis']) ?> / <?= htmlspecialchars($s['nisn']) ?></td>
+                            <td><strong><?= htmlspecialchars($s['nama_lengkap']) ?></strong></td>
+                            <td><span class="badge"><?= htmlspecialchars($s['nama_kelas']) ?></span></td>
+                            <td><?= htmlspecialchars($s['kamar_asrama']) ?></td>
+                            <td><?php if (in_array($currentUser['role'], ['admin','wali_kelas'], true)): ?><a href="?page=cetak_rapor&santri_id=<?= (int)$s['id'] ?>" target="_blank" class="btn">Cetak Rapor PDF</a><?php else: ?>—<?php endif; ?></td>
+                        </tr>
+                        <?php endforeach; ?>
+                        <?php if (empty($santris)): ?><tr><td colspan="5">Belum ada data santri. Silakan tambah kelas dan import santri di menu Admin.</td></tr><?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+
+        <?php elseif ($page === 'users' && $currentUser['role'] === 'admin'):
+            $users = $pdo->query("SELECT u.*, k.nama_kelas FROM users u LEFT JOIN kelas k ON u.kelas_id = k.id")->fetchAll();
+            $kelasList = $pdo->query("SELECT * FROM kelas")->fetchAll();
+            $mapelList = $pdo->query("SELECT * FROM mapels ORDER BY urutan")->fetchAll();
+            $assigns = $pdo->query("SELECT gm.*, u.name, k.nama_kelas, m.nama_mapel FROM guru_mapels gm JOIN users u ON gm.user_id=u.id JOIN kelas k ON gm.kelas_id=k.id JOIN mapels m ON gm.mapel_id=m.id")->fetchAll();
+        ?>
+            <h2>Manajemen Akun Admin, Wali Kelas & Guru Mapel</h2>
+            <div class="grid2">
+                <form method="POST" class="card">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+                    <input type="hidden" name="action" value="add_user">
+                    <h3>Tambah Akun Baru</h3>
+                    <label>Nama & Gelar</label><input type="text" name="name" required>
+                    <label>NIP / NIY</label><input type="text" name="nip">
+                    <label>Email Login</label><input type="email" name="email" required>
+                    <label>Password</label><input type="password" name="password" minlength="8" value="guru12345" required>
+                    <label>Role Jabatan</label>
+                    <select name="role">
+                        <option value="guru_mapel">Guru Mata Pelajaran</option>
+                        <option value="wali_kelas">Wali Kelas</option>
+                        <option value="musyrif">Musyrif Asrama / Tahfidz</option>
+                        <option value="admin">Admin Sekolah</option>
+                    </select>
+                    <label>Kelas Perwalian (Khusus Wali Kelas)</label>
+                    <select name="kelas_id"><option value="">-- Bukan Wali Kelas --</option><?php foreach($kelasList as $k): ?><option value="<?= $k['id'] ?>"><?= h($k['nama_kelas']) ?></option><?php endforeach; ?></select>
+                    <button type="submit" class="btn">Simpan Akun</button>
+                </form>
+
+                <div class="card">
+                    <h3>Plotting Mengajar Guru Mapel</h3>
+                    <form method="POST">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+                        <input type="hidden" name="action" value="assign_mapel">
+                        <label>Pilih Guru</label><select name="user_id"><?php foreach($users as $u): ?><option value="<?= $u['id'] ?>"><?= h($u['name']) ?></option><?php endforeach; ?></select>
+                        <label>Pilih Kelas</label><select name="kelas_id"><?php foreach($kelasList as $k): ?><option value="<?= $k['id'] ?>"><?= h($k['nama_kelas']) ?></option><?php endforeach; ?></select>
+                        <label>Pilih Mapel</label><select name="mapel_id"><?php foreach($mapelList as $m): ?><option value="<?= $m['id'] ?>"><?= h($m['nama_mapel']) ?></option><?php endforeach; ?></select>
+                        <button type="submit" class="btn">Tugaskan Mapel</button>
+                    </form>
+                    <table style="margin-top:15px">
+                        <?php foreach($assigns as $a): ?><tr><td><strong><?= h($a['name']) ?></strong></td><td><?= h($a['nama_kelas']) ?></td><td><?= h($a['nama_mapel']) ?></td></tr><?php endforeach; ?>
+                    </table>
+                </div>
+            </div>
+
+        <?php elseif ($page === 'kelas' && $currentUser['role'] === 'admin'):
+            $kelasList = $pdo->query("SELECT * FROM kelas ORDER BY nama_kelas")->fetchAll();
+            $selKelas = $_GET['kelas_id'] ?? ($kelasList[0]['id'] ?? 0);
+            $santris = $selKelas ? $pdo->query("SELECT * FROM santris WHERE kelas_id = " . (int)$selKelas)->fetchAll() : [];
+        ?>
+            <h2>Manajemen Kelas & Import Santri per Kelas</h2>
+            <div class="grid2">
+                <form method="POST" class="card">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+                    <input type="hidden" name="action" value="add_kelas">
+                    <h3>1. Buat Rombel Kelas</h3>
+                    <label>Nama Kelas</label><input type="text" name="nama_kelas" required placeholder="VII-A">
+                    <label>Fase Kurikulum Merdeka</label>
+                    <select name="fase"><option value="A">Fase A (MI 1-2)</option><option value="B">Fase B (MI 3-4)</option><option value="C">Fase C (MI 5-6)</option><option value="D" selected>Fase D (MTs 7-9)</option><option value="E">Fase E (MA 10)</option><option value="F">Fase F (MA 11-12)</option></select>
+                    <button type="submit" class="btn">Simpan Kelas</button>
+                </form>
+                <form method="POST" enctype="multipart/form-data" class="card">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+                    <input type="hidden" name="action" value="import_santri_csv">
+                    <h3>2. Import Santri per Kelas (CSV)</h3>
+                    <a href="?page=download_template" class="btn btn-amber" style="margin-bottom:10px">Download Template CSV</a><br>
+                    <label>Pilih Kelas Tujuan</label>
+                    <select name="kelas_id" required><?php foreach($kelasList as $k): ?><option value="<?= $k['id'] ?>" <?= $selKelas==$k['id']?'selected':'' ?>><?= h($k['nama_kelas']) ?> (Fase <?= $k['fase'] ?>)</option><?php endforeach; ?></select>
+                    <label>File CSV</label><input type="file" name="file_csv" accept=".csv" required>
+                    <button type="submit" class="btn">Upload ke Kelas</button>
+                </form>
+            </div>
+            <div class="card">
+                <form method="GET"><input type="hidden" name="page" value="kelas"><label>Tampilkan Kelas:</label>
+                    <select name="kelas_id" onchange="this.form.submit()" style="width:200px"><?php foreach($kelasList as $k): ?><option value="<?= $k['id'] ?>" <?= $selKelas==$k['id']?'selected':'' ?>><?= h($k['nama_kelas']) ?></option><?php endforeach; ?></select>
+                </form>
+                <table>
+                    <thead><tr><th>NIS</th><th>NISN</th><th>Nama Santri</th><th>L/P</th><th>Asrama</th></tr></thead>
+                    <tbody><?php foreach($santris as $s): ?><tr><td><?= h($s['nis']) ?></td><td><?= h($s['nisn']) ?></td><td><strong><?= h($s['nama_lengkap']) ?></strong></td><td><?= h($s['jenis_kelamin']) ?></td><td><?= h($s['kamar_asrama']) ?></td></tr><?php endforeach; ?></tbody>
+                </table>
+            </div>
+
+        <?php elseif ($page === 'tp'):
+            $mapels = $pdo->query("SELECT * FROM mapels ORDER BY urutan")->fetchAll();
+            $selMapel = $_GET['mapel_id'] ?? ($mapels[0]['id'] ?? 1);
+            $selFase = strtoupper((string)($_GET['fase'] ?? 'D'));
+            if (!in_array($selFase, ['A','B','C','D','E','F'], true)) $selFase = 'D';
+            $tpListStmt = $pdo->prepare('SELECT * FROM tujuan_pembelajarans WHERE mapel_id=? AND fase=? ORDER BY urutan_atp');
+            $tpListStmt->execute([(int)$selMapel, $selFase]);
+            $tps = $tpListStmt->fetchAll();
+        ?>
+            <h2>Bank Capaian Pembelajaran (CP), ATP & Tujuan Pembelajaran (TP)</h2>
+            <div class="grid2">
+                <form method="POST" class="card">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+                    <input type="hidden" name="action" value="add_tp">
+                    <h3>Tambah TP Baru</h3>
+                    <label>Mata Pelajaran</label><select name="mapel_id"><?php foreach($mapels as $m): ?><option value="<?= $m['id'] ?>" <?= $selMapel==$m['id']?'selected':'' ?>><?= h($m['nama_mapel']) ?></option><?php endforeach; ?></select>
+                    <label>Fase</label><select name="fase"><?php foreach(['A','B','C','D','E','F'] as $f): ?><option <?= $selFase==$f?'selected':'' ?>><?= $f ?></option><?php endforeach; ?></select>
+                    <label>Urutan ATP</label><input type="number" name="urutan_atp" value="<?= count($tps)+1 ?>" required>
+                    <label>Kode TP</label><input type="text" name="kode_tp" placeholder="TP.1" required>
+                    <label>Elemen CP</label><input type="text" name="elemen_cp" placeholder="Fikih Ibadah">
+                    <label>Deskripsi TP (Diawali Kata Kerja Operasional)</label><textarea name="deskripsi_tp" rows="3" required placeholder="memahami tata cara thaharah dan wudhu dengan benar"></textarea>
+                    <button type="submit" class="btn">Simpan TP ke ATP</button>
+                </form>
+                <div class="card">
+                    <form method="GET" style="display:flex;gap:10px"><input type="hidden" name="page" value="tp">
+                        <select name="mapel_id" onchange="this.form.submit()"><?php foreach($mapels as $m): ?><option value="<?= $m['id'] ?>" <?= $selMapel==$m['id']?'selected':'' ?>><?= h($m['nama_mapel']) ?></option><?php endforeach; ?></select>
+                        <select name="fase" onchange="this.form.submit()" style="width:120px"><?php foreach(['A','B','C','D','E','F'] as $f): ?><option <?= $selFase==$f?'selected':'' ?>><?= $f ?></option><?php endforeach; ?></select>
+                    </form>
+                    <table>
+                        <thead><tr><th>ATP</th><th>Kode</th><th>Elemen CP</th><th>Rumusan TP</th></tr></thead>
+                        <tbody><?php foreach($tps as $t): ?><tr><td><?= h($t['urutan_atp']) ?></td><td><strong><?= h($t['kode_tp']) ?></strong></td><td><?= h($t['elemen_cp']) ?></td><td><?= h($t['deskripsi_tp']) ?></td></tr><?php endforeach; ?></tbody>
+                    </table>
+                </div>
+            </div>
+
+        <?php elseif ($page === 'input_nilai'):
+            if ($currentUser['role'] === 'guru_mapel') {
+                $assignedClasses = $pdo->prepare('SELECT DISTINCT k.* FROM kelas k JOIN guru_mapels gm ON gm.kelas_id=k.id WHERE gm.user_id=? ORDER BY k.nama_kelas');
+                $assignedClasses->execute([$currentUser['id']]); $kelasList = $assignedClasses->fetchAll();
+            } else { $kelasList = $pdo->query('SELECT * FROM kelas ORDER BY nama_kelas')->fetchAll(); }
+            $selKelas = validInt($_GET['kelas_id'] ?? ($kelasList[0]['id'] ?? null)) ?? 0;
+            $kelasObj = null;
+            foreach ($kelasList as $kItem) { if ((int)$kItem['id'] === $selKelas) { $kelasObj = $kItem; break; } }
+            if ($currentUser['role'] === 'guru_mapel') {
+                $mapelStmt = $pdo->prepare('SELECT DISTINCT m.* FROM mapels m JOIN guru_mapels gm ON gm.mapel_id=m.id WHERE gm.user_id=? AND gm.kelas_id=? ORDER BY m.urutan');
+                $mapelStmt->execute([$currentUser['id'], $selKelas]); $mapels = $mapelStmt->fetchAll();
+            } else { $mapels = $pdo->query('SELECT * FROM mapels ORDER BY urutan')->fetchAll(); }
+            $selMapel = validInt($_GET['mapel_id'] ?? ($mapels[0]['id'] ?? null)) ?? 0;
+            $mapelAllowed = false; foreach ($mapels as $mItem) { if ((int)$mItem['id'] === $selMapel) { $mapelAllowed = true; break; } }
+            $tpQuery = $pdo->prepare('SELECT * FROM tujuan_pembelajarans WHERE mapel_id=? AND fase=? ORDER BY urutan_atp');
+            if ($kelasObj && $selMapel && $mapelAllowed) { $tpQuery->execute([$selMapel, $kelasObj['fase']]); $tps = $tpQuery->fetchAll(); } else { $tps = []; }
+            $santriStmt = $pdo->prepare('SELECT * FROM santris WHERE kelas_id=? ORDER BY nama_lengkap');
+            if ($kelasObj) { $santriStmt->execute([$selKelas]); $santris = $santriStmt->fetchAll(); } else { $santris = []; }
+        ?>
+            <h2>Input Nilai Berbasis TP/ATP (Deskripsi Rapor Otomatis)</h2>
+            <form method="GET" class="card" style="display:flex;gap:10px">
+                <input type="hidden" name="page" value="input_nilai">
+                <select name="kelas_id" onchange="this.form.submit()"><?php foreach($kelasList as $k): ?><option value="<?= $k['id'] ?>" <?= $selKelas==$k['id']?'selected':'' ?>>Kelas <?= h($k['nama_kelas']) ?> (Fase <?= $k['fase'] ?>)</option><?php endforeach; ?></select>
+                <select name="mapel_id" onchange="this.form.submit()"><?php foreach($mapels as $m): ?><option value="<?= $m['id'] ?>" <?= $selMapel==$m['id']?'selected':'' ?>><?= h($m['nama_mapel']) ?></option><?php endforeach; ?></select>
+            </form>
+            <?php if (empty($tps)): ?>
+                <div class="alert alert-err">Belum ada TP/ATP untuk mapel & fase ini. <a href="?page=tp&mapel_id=<?= $selMapel ?>&fase=<?= $kelasObj['fase']??'D' ?>">Klik di sini untuk membuat TP terlebih dahulu.</a></div>
+            <?php else: ?>
+                <form method="POST" class="card">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+                    <input type="hidden" name="action" value="save_nilai_tp"><input type="hidden" name="kelas_id" value="<?= $selKelas ?>"><input type="hidden" name="mapel_id" value="<?= $selMapel ?>">
+                    <table>
+                        <thead><tr><th>Nama Santri</th><?php foreach($tps as $t): ?><th title="<?= h($t['deskripsi_tp']) ?>"><?= h($t['kode_tp']) ?></th><?php endforeach; ?><th>Nilai Akhir</th><th>Deskripsi Capaian Kompetensi</th></tr></thead>
+                        <tbody>
+                            <?php foreach($santris as $s): $nRow = $pdo->query("SELECT * FROM nilais WHERE santri_id={$s['id']} AND mapel_id=".(int)$selMapel)->fetch(); ?>
+                            <tr>
+                                <td><strong><?= h($s['nama_lengkap']) ?></strong></td>
+                                <?php foreach($tps as $t): $dt = $pdo->query("SELECT skor_tp FROM nilai_detail_tps WHERE santri_id={$s['id']} AND tp_id={$t['id']}")->fetch(); ?>
+                                    <td><input type="number" min="0" max="100" name="skor_tp[<?= $s['id'] ?>][<?= $t['id'] ?>]" value="<?= $dt['skor_tp'] ?? '' ?>" style="width:65px;margin:0"></td>
+                                <?php endforeach; ?>
+                                <td><strong><?= $nRow ? number_format($nRow['nilai_akhir'], 0) : '-' ?></strong></td>
+                                <td style="font-size:11px"><?= $nRow ? htmlspecialchars($nRow['deskripsi_tercapai'] . ' ' . $nRow['deskripsi_bimbingan']) : '-' ?></td>
+                            </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                    <button type="submit" class="btn" style="margin-top:15px">Simpan Nilai & Generate Deskripsi</button>
+                </form>
+            <?php endif; ?>
+
+        <?php elseif ($page === 'ponpes_wali'):
+            $kelasList = ($currentUser['role'] === 'wali_kelas' && $currentUser['kelas_id'])
+                ? $pdo->query("SELECT * FROM kelas WHERE id=".(int)$currentUser['kelas_id'])->fetchAll()
+                : $pdo->query("SELECT * FROM kelas")->fetchAll();
+            $selKelas = validInt($_GET['kelas_id'] ?? ($kelasList[0]['id'] ?? null)) ?? 0;
+            $allowedClassIds = array_map(static fn($row) => (int)$row['id'], $kelasList);
+            if (!in_array($selKelas, $allowedClassIds, true)) { $selKelas = (int)($kelasList[0]['id'] ?? 0); }
+            $santriQuery = $pdo->prepare('SELECT * FROM santris WHERE kelas_id=? ORDER BY nama_lengkap');
+            if ($selKelas) { $santriQuery->execute([$selKelas]); $santris = $santriQuery->fetchAll(); } else { $santris = []; }
+        ?>
+            <h2>Input Tahfidz Al-Qur'an, Akhlak Asrama, Absensi & P5RA</h2>
+            <form method="GET" class="card"><input type="hidden" name="page" value="ponpes_wali"><label>Pilih Kelas:</label>
+                <select name="kelas_id" onchange="this.form.submit()" style="width:220px"><?php foreach($kelasList as $k): ?><option value="<?= $k['id'] ?>" <?= $selKelas==$k['id']?'selected':'' ?>><?= h($k['nama_kelas']) ?></option><?php endforeach; ?></select>
+            </form>
+            <form method="POST" class="card">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+                <input type="hidden" name="action" value="save_ponpes_wali"><input type="hidden" name="kelas_id" value="<?= $selKelas ?>">
+                <div class="grid2">
+                    <div><label>Tema Projek P5RA</label><input type="text" name="p5ra_tema" value="Kearifan Lokal & Hidup Berkelanjutan"></div>
+                    <div><label>Judul Projek P5RA</label><input type="text" name="p5ra_judul" value="Pesantren Hijau Berbasis Ekoteologi"></div>
+                    <div><label>Nilai Rahmatan lil Alamin</label><input type="text" name="p5ra_nilai_rahmatan" value="Ta'addub & Qudwah"></div>
+                </div>
+                <table>
+                    <thead><tr><th>Nama Santri</th><th>Capaian Tahfidz</th><th>Predikat</th><th>Akhlak</th><th>Ubudiyah</th><th>S/I/A</th><th>P5RA</th><th>Catatan</th></tr></thead>
+                    <tbody>
+                        <?php foreach($santris as $s): $np = $pdo->query("SELECT * FROM nilai_ponpes WHERE santri_id={$s['id']}")->fetch(); ?>
+                        <tr>
+                            <td><strong><?= h($s['nama_lengkap']) ?></strong></td>
+                            <td><input type="text" name="ponpes[<?= $s['id'] ?>][tahfidz]" value="<?= h($np['capaian_tahfidz']??'Juz 30') ?>" style="width:120px;margin:0"></td>
+                            <td><select name="ponpes[<?= $s['id'] ?>][predikat_tahfidz]" style="width:95px;margin:0"><?php foreach(['Mumtaz','Jayyid Jiddan','Jayyid','Maqbul'] as $p): ?><option <?= ($np['predikat_tahfidz']??'')==$p?'selected':'' ?>><?= $p ?></option><?php endforeach; ?></select></td>
+                            <td><select name="ponpes[<?= $s['id'] ?>][akhlak]" style="width:95px;margin:0"><?php foreach(['Sangat Baik','Baik','Cukup'] as $a): ?><option <?= ($np['akhlak_asrama']??'')==$a?'selected':'' ?>><?= $a ?></option><?php endforeach; ?></select></td>
+                            <td><select name="ponpes[<?= $s['id'] ?>][ubudiyah]" style="width:95px;margin:0"><?php foreach(['Sangat Baik','Baik','Cukup'] as $u): ?><option <?= ($np['ibadah_ubudiyah']??'')==$u?'selected':'' ?>><?= $u ?></option><?php endforeach; ?></select></td>
+                            <td style="white-space:nowrap">
+                                <input type="number" min="0" max="365" name="ponpes[<?= $s['id'] ?>][sakit]" value="<?= $np['sakit']??0 ?>" style="width:45px;margin:0">
+                                <input type="number" min="0" max="365" name="ponpes[<?= $s['id'] ?>][izin]" value="<?= $np['izin']??0 ?>" style="width:45px;margin:0">
+                                <input type="number" min="0" max="365" name="ponpes[<?= $s['id'] ?>][alpha]" value="<?= $np['alpha']??0 ?>" style="width:45px;margin:0">
+                            </td>
+                            <td>
+                                <select name="ponpes[<?= $s['id'] ?>][p5ra_predikat]" style="width:70px;margin:0"><?php foreach(['SAB','BSH','SB','MB'] as $p5): ?><option <?= ($np['p5ra_predikat']??'BSH')==$p5?'selected':'' ?>><?= $p5 ?></option><?php endforeach; ?></select>
+                                <input type="text" name="ponpes[<?= $s['id'] ?>][p5ra_catatan]" value="<?= h($np['p5ra_catatan'] ?? 'Ananda aktif dan bekerja sama dengan baik selama projek berlangsung.') ?>" style="width:160px;margin:0" aria-label="Catatan P5RA">
+                            </td>
+                            <td><input type="text" name="ponpes[<?= $s['id'] ?>][catatan]" value="<?= h($np['catatan']??'Pertahankan prestasi dan hafalan.') ?>" style="width:150px;margin:0"></td>
+                        </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+                <button type="submit" class="btn" style="margin-top:15px">Simpan Semua Data</button>
+            </form>
+
+        <?php elseif ($page === 'pengaturan' && $currentUser['role'] === 'admin'): ?>
+            <h2>Pengaturan Profil Sekolah & Backup Database</h2>
+            <div class="grid2">
+                <form method="POST" class="card">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+                    <input type="hidden" name="action" value="update_sekolah">
+                    <label>Nama Madrasah / Sekolah</label><input type="text" name="nama_madrasah" value="<?= h($sekolah['nama_madrasah']) ?>">
+                    <label>NPSN</label><input type="text" name="npsn" value="<?= h($sekolah['npsn']) ?>">
+                    <label>NSM</label><input type="text" name="nsm" value="<?= h($sekolah['nsm']) ?>">
+                    <label>Alamat</label><input type="text" name="alamat" value="<?= h($sekolah['alamat']) ?>">
+                    <label>Kabupaten / Kota</label><input type="text" name="kabupaten_kota" value="<?= h($sekolah['kabupaten_kota']) ?>">
+                    <label>Provinsi</label><input type="text" name="provinsi" value="<?= h($sekolah['provinsi']) ?>">
+                    <label>Kepala Sekolah</label><input type="text" name="kepala_madrasah" value="<?= h($sekolah['kepala_madrasah']) ?>">
+                    <label>NIP Kepala Sekolah</label><input type="text" name="nip_kepala" value="<?= h($sekolah['nip_kepala']) ?>">
+                    <label>Tahun Pelajaran</label><input type="text" name="tahun_ajaran" value="<?= h($sekolah['tahun_ajaran']) ?>">
+                    <label>Semester</label><select name="semester"><option <?= $sekolah['semester']=='Ganjil'?'selected':'' ?>>Ganjil</option><option <?= $sekolah['semester']=='Genap'?'selected':'' ?>>Genap</option></select>
+                    <label>Tanggal Rapor</label><input type="date" name="tanggal_rapor" value="<?= h($sekolah['tanggal_rapor']) ?>">
+                    <button type="submit" class="btn">Simpan Perubahan</button>
+                </form>
+                <div class="card">
+                    <h3>Backup Database Sekolah</h3>
+                    <p style="font-size:13px;color:#475569">Unduh salinan lengkap database SQLite sekolah Anda.</p>
+                    <a href="?page=backup_db" class="btn btn-amber">Download Backup Database (.sqlite)</a>
+                </div>
+            </div>
+        <?php endif; ?>
+    </main>
+</div>
+<?php endif; ?>
+
+</body>
+</html>

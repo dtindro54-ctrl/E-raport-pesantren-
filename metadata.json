@@ -1,0 +1,6 @@
+{
+  "name": "e-Rapor 2025.2 Terpadu Pondok Pesantren",
+  "description": "Sistem Informasi Hasil Belajar Akademik Kurikulum Merdeka (CP/ATP/TP) dan Kepesantrenan (Tahfidz, Adab, Ubudiyah, P5RA) dengan Cetak Rapor Standar A4.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

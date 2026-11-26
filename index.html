@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>e-Rapor 2025.2 Terpadu Pondok Pesantren</title>
+    <meta
+      name="description"
+      content="Sistem Informasi Hasil Belajar Akademik Kurikulum Merdeka (CP/ATP/TP) dan Kepesantrenan (Tahfidz, Adab, Ubudiyah, P5RA) dengan Cetak Rapor Standar A4."
+    />
+    <meta property="og:title" content="e-Rapor 2025.2 Terpadu Pondok Pesantren" />
+    <meta
+      property="og:description"
+      content="Sistem Informasi Hasil Belajar Akademik Kurikulum Merdeka (CP/ATP/TP) dan Kepesantrenan (Tahfidz, Adab, Ubudiyah, P5RA) dengan Cetak Rapor Standar A4."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem('erapor_theme_preference') || 'auto';
+          var isDark =
+            pref === 'dark' ||
+            (pref === 'auto' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var root = document.documentElement;
+          if (isDark) root.classList.add('dark');
+          root.setAttribute('data-theme', isDark ? 'dark' : 'light');
+          root.setAttribute('data-theme-pref', pref);
+          root.style.colorScheme = isDark ? 'dark' : 'light';
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-slate-50 text-slate-900 antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
